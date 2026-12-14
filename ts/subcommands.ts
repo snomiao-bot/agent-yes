@@ -6564,6 +6564,11 @@ async function cmdSend(
         "Busy targets receive input without waiting for idle using native Enter input.\n" +
         "Explicit --code=alt-m requests immediate send and may interrupt work.\n" +
         "Existing drafts are protected and may defer delivery.\n\n" +
+        "A navigation key (--code=up|down|left|right|home|end|pgup|pgdn) is sent\n" +
+        "after the message. With an empty message it sends only that key on a\n" +
+        "local target (the same sequence as `ay key`). An empty message with\n" +
+        "enter, or with no key, is refused. A remote target cannot take a\n" +
+        "key-only send; use `ay key` on the host that runs the agent.\n\n" +
         "Exit: 0 sent, 3 target unreachable (nothing sent; ay ls shows it as\n" +
         "'unreachable' — ay restart <pid> revives it), 4 QUEUED (accepted, not yet\n" +
         "submitted: either the CLI queued it, or its input box held someone's draft and\n" +
@@ -6579,7 +6584,7 @@ async function cmdSend(
       type: "string",
       default: "enter",
       description:
-        "Trailing control code (enter|alt-m|esc|ctrl-c|ctrl-y|tab|none); alt-m may interrupt work",
+        "Trailing control code (enter|alt-m|esc|ctrl-c|ctrl-y|tab|none, or navigation up|down|left|right|home|end|pgup|pgdn). An empty message with a navigation key sends only that key; alt-m may interrupt work",
     })
     .option("interrupt", {
       alias: "i",
@@ -6703,23 +6708,40 @@ async function cmdSend(
 
   if (!keyword)
     throw new Error(
-      "usage: ay send <keyword> <msg|-> [--code=enter|alt-m|esc|ctrl-c|ctrl-y|tab|none]",
+      "usage: ay send <keyword> <msg|-> [--code=enter|alt-m|esc|ctrl-c|ctrl-y|tab|none|up|down|left|right|home|end|pgup|pgdn]",
     );
 
   // Second line of defence, independent of how the message went missing: never
   // deliver nothing. Sending an empty body is never what anyone meant, and its
   // whole cost is paid by the RECIPIENT, who cannot tell "no message" from
   // "nothing to say". `-` is exempt here and validated after stdin is read.
-  if (rawMessage !== "-" && rawMessage.trim() === "") {
+  //
+  // A navigation key is the exception. `ay send <kw> "" --code=down` is how
+  // people move a selection menu, and the body is empty on purpose: send only
+  // that key sequence (the same bytes as `ay key`). Enter, or any other code,
+  // is still refused.
+  const codeName = argv.code.toLowerCase();
+  const emptyBody = rawMessage !== "-" && rawMessage.trim() === "";
+  const navOnly = emptyBody && isNavigationCode(codeName);
+  if (emptyBody && !navOnly) {
     throw new Error(
       "ay send: refusing to send an empty message. Pass the text as a single argument, " +
         "or use `-` to read the body from stdin (e.g. `ay send <keyword> - < file.txt`).",
     );
   }
 
-  const codeName = argv.code.toLowerCase();
   {
     const remote = await resolveRemoteSpec(keyword);
+    // A key-only send is a paced local write (`ay key`). The remote /api/send
+    // path delivers a message plus a trailing code and cannot do that, so fail
+    // here instead of posting an empty body.
+    if (remote && navOnly) {
+      const onHost = remote.keyword || "<keyword>";
+      throw new Error(
+        `--code=${codeName} with an empty message sends only that key, which a remote target cannot accept. ` +
+          `On the host that runs the agent: ay key ${onHost} ${codeName}`,
+      );
+    }
     // --raw / AGENT_YES_SEND_RAW means "deliver verbatim"; it has to be honoured
     // on this path too, now that the remote path wraps at all.
     if (remote && argv.interrupt)
@@ -6782,7 +6804,7 @@ async function cmdSend(
   // `-` is the exception: resolving it means reading stdin, and a send that
   // cannot land must not first consume the caller's piped body. That form keeps
   // the reachability gate first and pays its cap check afterwards.
-  if (rawMessage !== "-" && record.mode !== "stream") {
+  if (!navOnly && rawMessage !== "-" && record.mode !== "stream") {
     const rawFlag = Boolean(argv.raw) || process.env.AGENT_YES_SEND_RAW === "1";
     const err = sendPayloadCapError(
       rawMessage.length,
@@ -6849,6 +6871,26 @@ async function cmdSend(
   const force = Boolean(argv.force) || process.env.AGENT_YES_FORCE_SEND === "1";
   const raw = Boolean(argv.raw) || process.env.AGENT_YES_SEND_RAW === "1";
   const sender = await enforceSendGuards(record, force);
+
+  // Empty body + a navigation key: the caller wants the key, not a message.
+  // Skip the envelope, the composer guard, and submit-confirm — those exist
+  // for text — and write the same paced sequence `ay key` uses. A bare key is
+  // not a message, so it is not recorded in the mailbox (same as esc/ctrl-c
+  // with no body).
+  if (navOnly) {
+    if (record.mode === "stream")
+      throw new Error("ay send: --code is not supported for stream sessions; use --interrupt");
+    await withIpcLock(
+      record.pid,
+      () => writeKeysPaced(fifoPath, [trailing], KEY_PACE_MS),
+      (why) =>
+        process.stderr.write(
+          `warning: ay send writing pid ${record.pid} without the input lock (${why})\n`,
+        ),
+    );
+    process.stdout.write(`sent to pid ${record.pid} (${record.cli}): ${codeName}\n`);
+    return 0;
+  }
 
   // A bare "exit" / "/exit" isn't a prompt to type — claude only honours the
   // literal `/exit` command, so `ay send <pid> exit` lands as plain text and the
@@ -7716,6 +7758,26 @@ export const GRACEFUL_EXIT_COMMANDS: Record<string, string> = {
 
 export function isSubmitCode(code: string): boolean {
   return code === "\r" || code === "\x1bm";
+}
+
+/** Cursor keys `ay key` already knows. An empty `ay send` body with one of
+ * these is a keypress, not a blank message. Callers pass a lowercased name;
+ * this lowercases too so a mixed-case `--code=Down` still matches. */
+const NAVIGATION_CODES = new Set([
+  "up",
+  "down",
+  "left",
+  "right",
+  "home",
+  "end",
+  "pageup",
+  "pgup",
+  "pagedown",
+  "pgdn",
+]);
+
+export function isNavigationCode(name: string): boolean {
+  return NAVIGATION_CODES.has(name.toLowerCase());
 }
 
 export function controlCodeFromName(name: string): string {
