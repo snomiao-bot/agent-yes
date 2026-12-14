@@ -181,6 +181,132 @@ describe("subcommands.controlCodeFromName", () => {
     const { controlCodeFromName } = await loadModule();
     expect(() => controlCodeFromName("nope")).toThrow(/unknown key\/code/);
   });
+
+  it("treats cursor keys as navigation, not a submit", async () => {
+    const { controlCodeFromName, isNavigationCode, isSubmitCode } = await loadModule();
+    for (const name of [
+      "up",
+      "down",
+      "left",
+      "right",
+      "home",
+      "end",
+      "pgup",
+      "pgdn",
+      "pageup",
+      "pagedown",
+    ]) {
+      expect(isNavigationCode(name)).toBe(true);
+      expect(isSubmitCode(controlCodeFromName(name))).toBe(false);
+    }
+    expect(isNavigationCode("Down")).toBe(true);
+    for (const name of ["enter", "esc", "ctrl-c", "tab", "none", ""])
+      expect(isNavigationCode(name)).toBe(false);
+  });
+});
+
+describe("ay send empty body with a navigation key", () => {
+  async function runSend(args: string[]) {
+    const { runSubcommand } = await loadModule();
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const out = process.stdout.write.bind(process.stdout);
+    const err = process.stderr.write.bind(process.stderr);
+    (process.stdout as any).write = (s: any) => {
+      stdout.push(String(s));
+      return true;
+    };
+    (process.stderr as any).write = (s: any) => {
+      stderr.push(String(s));
+      return true;
+    };
+    const savedPid = process.env.AGENT_YES_PID;
+    delete process.env.AGENT_YES_PID;
+    try {
+      const code = await runSubcommand(["bun", "cli.js", "send", ...args]);
+      return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+    } finally {
+      process.stdout.write = out;
+      process.stderr.write = err;
+      if (savedPid === undefined) delete process.env.AGENT_YES_PID;
+      else process.env.AGENT_YES_PID = savedPid;
+    }
+  }
+
+  it("still refuses an empty body with enter or no navigation key", async () => {
+    for (const args of [
+      ["1111", ""],
+      ["1111", "", "--code=enter"],
+      ["1111", "", "--code=ctrl-c"],
+      ["1111", "", "--code=none"],
+    ]) {
+      const got = await runSend(args);
+      expect(got.code).toBe(1);
+      expect(got.stderr).toMatch(/refusing to send an empty message/);
+      expect(got.stderr).not.toMatch(/no agent matched/);
+    }
+  });
+
+  it("reaches resolve for an empty body with a navigation key", async () => {
+    for (const code of ["down", "Down", "up", "left", "right", "home", "end", "pgup", "pgdn"]) {
+      const got = await runSend(["999999", "", `--code=${code}`]);
+      expect(got.code).toBe(1);
+      expect(got.stderr).toMatch(/no agent matched "999999"/);
+      expect(got.stderr).not.toMatch(/empty message/);
+    }
+  });
+
+  it("points a remote key-only send at ay key", async () => {
+    const got = await runSend(["fixture@127.0.0.1:9:menu", "", "--code=down"]);
+    expect(got.code).toBe(1);
+    expect(got.stderr).toMatch(/ay key menu down/);
+    expect(got.stderr).not.toMatch(/refusing to send an empty message/);
+    expect(got.stdout).toBe("");
+  });
+
+  it("documents navigation keys in send help", async () => {
+    const got = await runSend(["--help"]);
+    expect(got.code).toBe(0);
+    expect(got.stdout).toContain("--code");
+    expect(got.stdout).toContain("pgup");
+    expect(got.stdout).toMatch(/empty message/);
+    expect(got.stdout).toContain("ay key");
+  });
+
+  it("writes only the key sequence for an empty body", async () => {
+    const fifo = await liveFifo(1111);
+    if (!fifo) return;
+    const { appendGlobalPid } = await import("./globalPidIndex.ts");
+    await appendGlobalPid({
+      pid: 1111,
+      cli: "claude",
+      prompt: "pick an option",
+      cwd: testHome,
+      log_file: null,
+      fifo_file: fifo,
+      status: "active",
+      exit_code: null,
+      exit_reason: null,
+      started_at: Date.now(),
+    });
+    const got = await runSend(["1111", "", "--code=down", "--force"]);
+    expect(got.code).toBe(0);
+    expect(got.stdout).toMatch(/sent to pid 1111 \(claude\): down/);
+    const fs = await import("fs");
+    const fd = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    try {
+      const buf = Buffer.alloc(64);
+      let n = 0;
+      try {
+        n = fs.readSync(fd, buf, 0, buf.length, null);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EAGAIN") throw e;
+      }
+      expect(buf.subarray(0, n).toString()).toBe("\x1b[B");
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
 });
 
 describe("subcommands.menuSelectKeys (ay select cursor arithmetic)", () => {
