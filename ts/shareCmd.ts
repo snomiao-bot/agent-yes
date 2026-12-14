@@ -293,6 +293,38 @@ async function shareRuntimeOf(args: string[] | null): Promise<"ts" | "rust"> {
   return daemonShareRuntime(args ?? [], () => !!findAyrsBinary());
 }
 
+// Which runtime the DAEMON runs — from its own registered env and args, not
+// from this shell's. 'ay share edit' and 'ay share rm' reinstall the daemon,
+// and a shell that opted out of Rust would otherwise decide the daemon's
+// runtime: the reinstall would move a Rust daemon to the TypeScript server,
+// and with it to the TypeScript room file, so every link to the room breaks.
+// 'ay share rotate' reads the daemon's env the same way.
+async function daemonShareRuntimeOf(
+  args: string[] | null,
+  daemonEnv: Record<string, string> | null,
+): Promise<"ts" | "rust"> {
+  const { daemonShareRuntime } = await import("./serveRust.ts");
+  const { findAyrsBinary } = await import("./rustBinary.ts");
+  return daemonShareRuntime(args ?? [], () => !!findAyrsBinary(), daemonEnv ?? {});
+}
+
+// The shell's own AGENT_YES_NO_RUST must not decide the daemon's runtime.
+//
+// The reinstall forwards the shell's settings to the daemon, and that setting
+// picks the runtime there: a shell that opted out of Rust would move a Rust
+// daemon to the TypeScript server — and with it to the TypeScript room file,
+// so every link to the room breaks. The daemon's own registration decides;
+// the shell's value follows it. True when the shell's value was changed, so
+// the prompt does not claim it reaches the daemon.
+function alignRuntimeOptOut(daemonEnv: Record<string, string> | null): boolean {
+  if (daemonEnv === null) return false;
+  const daemonOptOut = daemonEnv.AGENT_YES_NO_RUST === "1";
+  if ((process.env.AGENT_YES_NO_RUST === "1") === daemonOptOut) return false;
+  if (daemonOptOut) process.env.AGENT_YES_NO_RUST = "1";
+  else delete process.env.AGENT_YES_NO_RUST;
+  return true;
+}
+
 // shareRuntimeOf for a caller about to mint the room: fetches ayrs first, as
 // the daemon itself will, so a fresh box does not mint the TS room and print
 // its link while the daemon hosts the Rust one.
@@ -508,19 +540,27 @@ async function cmdShareMembers(
 // — change the daemon's share options and restart it, after the usual [y/N].
 async function cmdShareEdit(edits: ShareEdits, opts: ShareOptions): Promise<number> {
   const { yes, show, reveal, mount } = opts;
-  const { inspectServeDaemon, cmdServe } = await import("./serve.ts");
+  const { inspectServeDaemon, cmdServe, readServeDaemonEnv } = await import("./serve.ts");
   const d = await inspectServeDaemon();
-  const runtime = await shareRuntimeOf(d.args);
+  // The daemon's OWN env, not this shell's: it decides which runtime the
+  // daemon runs, and the reinstall below must not move it to the other one.
+  const daemonEnv = await readServeDaemonEnv();
+  const runtime = await daemonShareRuntimeOf(d.args, daemonEnv);
   const plan = planEdit(d.args, runtime, edits);
   if (plan.kind === "error") {
     process.stderr.write(`ay share edit: ${plan.message}\n`);
     return 1;
   }
-  const kept = keepRoomRuntime(plan.args, runtime, await shareRuntimeOf(plan.args));
+  const kept = keepRoomRuntime(
+    plan.args,
+    runtime,
+    await daemonShareRuntimeOf(plan.args, daemonEnv),
+  );
   if ("error" in kept) {
     process.stderr.write(`ay share edit: ${kept.error}\n`);
     return 1;
   }
+  const aligned = alignRuntimeOptOut(daemonEnv);
   // The tailscale route to the old port follows the port, in the same prompt.
   // `tailscale serve --set-path` replaces the route in place: no `off` first,
   // so a failure never leaves the mount without a route.
@@ -548,7 +588,7 @@ async function cmdShareEdit(edits: ShareEdits, opts: ShareOptions): Promise<numb
     (others.length
       ? `\n(also proxying to port ${moved!.from}, left as they are: ${others.join(", ")})`
       : ``) +
-    shellEnvNote(plan.env);
+    shellEnvNote(plan.env, aligned ? ["AGENT_YES_NO_RUST"] : []);
   if (!(await confirmRun(why, cmds, yes, show))) {
     process.stderr.write(`not changed\n`);
     return 1;
@@ -567,9 +607,11 @@ async function cmdShareEdit(edits: ShareEdits, opts: ShareOptions): Promise<numb
 }
 
 // The ay settings this shell has: they go to the daemon too, over its own.
-function shellEnvNote(setByCommand: Record<string, string>): string {
+// 'notForwarded' names the ones that do not: a setting that would change the
+// daemon's runtime is kept out of the reinstall.
+function shellEnvNote(setByCommand: Record<string, string>, notForwarded: string[] = []): string {
   const names = Object.keys(process.env)
-    .filter((k) => isDaemonEnvName(k) && !(k in setByCommand))
+    .filter((k) => isDaemonEnvName(k) && !(k in setByCommand) && !notForwarded.includes(k))
     .sort();
   return names.length
     ? `\n(this shell's ${names.join(", ")} also go${names.length === 1 ? "es" : ""} to the daemon, over its own)`
@@ -581,9 +623,12 @@ function shellEnvNote(setByCommand: Record<string, string>): string {
 // at the HTTP being removed. Never deletes the room, join-secret or token files.
 async function cmdShareRm(mode: ShareMode, opts: ShareOptions): Promise<number> {
   const { yes, show, reveal, mount } = opts;
-  const { inspectServeDaemon, cmdServe } = await import("./serve.ts");
+  const { inspectServeDaemon, cmdServe, readServeDaemonEnv } = await import("./serve.ts");
   const d = await inspectServeDaemon();
-  const runtime = await shareRuntimeOf(d.args);
+  // The daemon's OWN env, not this shell's: it decides which runtime the
+  // daemon runs, and the reinstall below must not move it to the other one.
+  const daemonEnv = await readServeDaemonEnv();
+  const runtime = await daemonShareRuntimeOf(d.args, daemonEnv);
   const plan = planRemove(d.args, runtime, mode);
   if (plan.kind === "noop") {
     process.stderr.write(`ay share rm: ${plan.message}\n`);
@@ -617,13 +662,19 @@ async function cmdShareRm(mode: ShareMode, opts: ShareOptions): Promise<number> 
     return (await runInherit(routeOff)) === 0 ? 0 : 1;
   }
   let args: string[] = [];
+  let aligned = false;
   if (plan.kind === "args") {
-    const kept = keepRoomRuntime(plan.args, runtime, await shareRuntimeOf(plan.args));
+    const kept = keepRoomRuntime(
+      plan.args,
+      runtime,
+      await daemonShareRuntimeOf(plan.args, daemonEnv),
+    );
     if ("error" in kept) {
       process.stderr.write(`ay share rm: ${kept.error}\n`);
       return 1;
     }
     args = kept.args;
+    aligned = alignRuntimeOptOut(daemonEnv);
   }
   const alsoRoute = routeOk && (plan.kind === "uninstall" || plan.endsHttp);
   const daemonCmd =
@@ -638,7 +689,7 @@ async function cmdShareRm(mode: ShareMode, opts: ShareOptions): Promise<number> 
         (plan.kind === "args" && args !== plan.args
           ? `\n(--no-rust keeps the TypeScript server, and with it the room)`
           : ``) +
-        shellEnvNote({});
+        shellEnvNote({}, aligned ? ["AGENT_YES_NO_RUST"] : []);
   if (!(await confirmRun(why, [daemonCmd, ...(alsoRoute ? [routeOff] : [])], yes, show))) {
     process.stderr.write(`not changed\n`);
     return 1;
