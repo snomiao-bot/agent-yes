@@ -13,6 +13,7 @@ const daemon = vi.hoisted(() => ({
   cmdServe: vi.fn(),
   ayrsServeEnv: () => ({}),
   readDaemonName: vi.fn(),
+  readServeDaemonEnv: vi.fn(),
 }));
 // `ay share members` probes the room; here it never leaves the process.
 const room = vi.hoisted(() => ({ probeWebrtcRoom: vi.fn() }));
@@ -190,6 +191,8 @@ beforeEach(async () => {
   daemon.inspectServeDaemon.mockReset();
   daemon.cmdServe.mockReset();
   daemon.readDaemonName.mockReset();
+  daemon.readServeDaemonEnv.mockReset();
+  daemon.readServeDaemonEnv.mockResolvedValue(null);
   daemon.readDaemonName.mockResolvedValue(null);
   room.probeWebrtcRoom.mockReset();
 });
@@ -1257,5 +1260,71 @@ describe("#637 review: failures, rooms and environments", () => {
     });
     expect(await share("members")).toBe(0);
     expect(nameAtProbe).toBeUndefined();
+  });
+});
+
+describe("#641: the daemon's own env decides its runtime", () => {
+  // A Rust daemon: its args delegate to ayrs and its own env has no opt-out.
+  const rustDaemon: State = { ...none, args: ["--webrtc"], running: true };
+
+  it("edit: this shell's AGENT_YES_NO_RUST does not decide the daemon's runtime", async () => {
+    daemon.inspectServeDaemon.mockResolvedValue(rustDaemon);
+    daemon.readServeDaemonEnv.mockResolvedValue({});
+    daemon.cmdServe.mockResolvedValue(0);
+    process.env.AGENT_YES_NO_RUST = "1";
+    try {
+      // The ICE options need the Rust daemon, and this daemon IS the Rust
+      // one: the shell's opt-out must not turn it into a TypeScript one.
+      expect(await share("edit", "--ice-udp-port", "47000", "-y")).toBe(0);
+      expect(err).not.toContain("ICE options need the Rust daemon");
+      expect(daemon.cmdServe.mock.calls[0]![0]).toEqual([
+        "install",
+        "--webrtc",
+        "--ice-udp-port",
+        "47000",
+      ]);
+    } finally {
+      delete process.env.AGENT_YES_NO_RUST;
+    }
+  });
+
+  it("edit: the shell's opt-out is not forwarded to the reinstalled daemon", async () => {
+    daemon.inspectServeDaemon.mockResolvedValue(httpDaemon);
+    daemon.readServeDaemonEnv.mockResolvedValue({});
+    let optOut: string | undefined = "unset";
+    daemon.cmdServe.mockImplementation(async () => {
+      optOut = process.env.AGENT_YES_NO_RUST;
+      return 0;
+    });
+    process.env.AGENT_YES_NO_RUST = "1";
+    try {
+      expect(await share("edit", "--port", "9000", "-y")).toBe(0);
+      // The daemon keeps the runtime it runs: the shell's opt-out is gone.
+      expect(optOut).toBeUndefined();
+      expect(err).not.toContain("AGENT_YES_NO_RUST");
+    } finally {
+      delete process.env.AGENT_YES_NO_RUST;
+    }
+  });
+
+  it("rm: the daemon's own opt-out wins over this shell's", async () => {
+    // A TypeScript daemon: its own env opted out of Rust.
+    daemon.inspectServeDaemon.mockResolvedValue({
+      ...webrtcDaemon,
+      args: ["--http", "--port", "7432", "--webrtc"],
+    });
+    daemon.readServeDaemonEnv.mockResolvedValue({ AGENT_YES_NO_RUST: "1" });
+    let optOut: string | undefined = "unset";
+    daemon.cmdServe.mockImplementation(async () => {
+      optOut = process.env.AGENT_YES_NO_RUST;
+      return 0;
+    });
+    try {
+      expect(await share("rm", "local", "-y")).toBe(0);
+      // The TypeScript server keeps its opt-out, whatever this shell says.
+      expect(optOut).toBe("1");
+    } finally {
+      delete process.env.AGENT_YES_NO_RUST;
+    }
   });
 });
