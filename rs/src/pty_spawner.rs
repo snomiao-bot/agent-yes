@@ -176,7 +176,7 @@ fn is_native_windows_exe(program: &str) -> bool {
 /// callers can choose to skip the assignment rather than emit a blank value.
 /// `${VAR:-default}` falls back to `default` when VAR is unset/empty (and never
 /// marks the entry unresolved) — used for overridable defaults like the model.
-fn expand_env_vars(raw: &str, unresolved: &mut bool) -> String {
+pub(crate) fn expand_env_vars(raw: &str, unresolved: &mut bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find("${") {
@@ -648,6 +648,252 @@ impl PtyContext {
         })?;
         Ok(())
     }
+
+    /// Raw file descriptor of the PTY master (Unix only), used for hot-upgrade
+    /// `execve()` handoff.
+    pub fn master_raw_fd(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            self.master.as_raw_fd()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+struct AdoptedMasterPty {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl MasterPty for AdoptedMasterPty {
+    fn resize(&self, size: PtySize) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let ws = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.pixel_width,
+            ws_ypixel: size.pixel_height,
+        };
+        // SAFETY: valid winsize pointer passed to TIOCSWINSZ on the PTY master fd.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCSWINSZ, &ws) } != 0 {
+            return Err(anyhow!(
+                "TIOCSWINSZ failed on adopted PTY: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_size(&self) -> Result<PtySize> {
+        use std::os::unix::io::AsRawFd;
+        let mut ws = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid winsize out-pointer passed to TIOCGWINSZ on the PTY master fd.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
+            return Err(anyhow!(
+                "TIOCGWINSZ failed on adopted PTY: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(PtySize {
+            rows: ws.ws_row,
+            cols: ws.ws_col,
+            pixel_width: ws.ws_xpixel,
+            pixel_height: ws.ws_ypixel,
+        })
+    }
+
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>> {
+        Ok(Box::new(self.file.try_clone()?))
+    }
+
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>> {
+        Ok(Box::new(self.file.try_clone()?))
+    }
+
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        use std::os::unix::io::AsRawFd;
+        let pgrp = unsafe { libc::tcgetpgrp(self.file.as_raw_fd()) };
+        if pgrp > 0 {
+            Some(pgrp)
+        } else {
+            None
+        }
+    }
+
+    fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        Some(self.file.as_raw_fd())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct AdoptedChild {
+    pid: u32,
+    exited: Option<portable_pty::ExitStatus>,
+}
+
+#[cfg(unix)]
+impl AdoptedChild {
+    fn decode_wait_status(status: libc::c_int) -> portable_pty::ExitStatus {
+        if libc::WIFEXITED(status) {
+            portable_pty::ExitStatus::with_exit_code(libc::WEXITSTATUS(status) as u32)
+        } else if libc::WIFSIGNALED(status) {
+            portable_pty::ExitStatus::with_signal(&format!("signal {}", libc::WTERMSIG(status)))
+        } else {
+            portable_pty::ExitStatus::with_exit_code(1)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl portable_pty::ChildKiller for AdoptedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        if let Some(pid) = signalable_pid(self.pid) {
+            let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(AdoptedChild {
+            pid: self.pid,
+            exited: self.exited.clone(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl portable_pty::Child for AdoptedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        if let Some(ref st) = self.exited {
+            return Ok(Some(st.clone()));
+        }
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if rc == 0 {
+            Ok(None)
+        } else if rc == self.pid as libc::pid_t {
+            let st = Self::decode_wait_status(status);
+            self.exited = Some(st.clone());
+            Ok(Some(st))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                let st = portable_pty::ExitStatus::with_exit_code(0);
+                self.exited = Some(st.clone());
+                Ok(Some(st))
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        if let Some(ref st) = self.exited {
+            return Ok(st.clone());
+        }
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, 0) };
+        if rc == self.pid as libc::pid_t {
+            let st = Self::decode_wait_status(status);
+            self.exited = Some(st.clone());
+            Ok(st)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                let st = portable_pty::ExitStatus::with_exit_code(0);
+                self.exited = Some(st.clone());
+                Ok(st)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+}
+
+/// Adopt an inherited PTY master fd and live child PID after an in-place
+/// `execve()` hot-upgrade (Unix only).
+#[cfg(unix)]
+pub fn adopt_pty(master_fd: i32, child_pid: u32) -> Result<PtyContext> {
+    use std::os::unix::io::FromRawFd;
+
+    agent_yes::hot_upgrade::set_cloexec(master_fd)
+        .map_err(|e| anyhow!("Failed to re-set FD_CLOEXEC on adopted PTY fd {master_fd}: {e}"))?;
+
+    // SAFETY: `master_fd` was inherited from the pre-execve wrapper and is now
+    // exclusively owned by this AdoptedMasterPty.
+    let file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let master: Box<dyn MasterPty + Send> = Box::new(AdoptedMasterPty { file });
+    let mut reader = master.try_clone_reader()?;
+    let writer = master.take_writer()?;
+    let child: Box<dyn portable_pty::Child + Send + Sync> = Box::new(AdoptedChild {
+        pid: child_pid,
+        exited: None,
+    });
+
+    let (output_tx, output_rx) = mpsc::unbounded_channel::<String>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut partial = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let combined;
+                    let bytes: &[u8] = if partial.is_empty() {
+                        &buf[..n]
+                    } else {
+                        partial.extend_from_slice(&buf[..n]);
+                        combined = std::mem::take(&mut partial);
+                        &combined
+                    };
+                    let (valid, leftover) = extract_valid_utf8(bytes);
+                    if !valid.is_empty() && output_tx.send(valid.to_string()).is_err() {
+                        break;
+                    }
+                    partial = leftover.to_vec();
+                }
+                Err(e) => {
+                    debug!("Adopted PTY read error: {}", e);
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(PtyContext {
+        master,
+        child,
+        output_rx,
+        writer: Arc::new(Mutex::new(writer)),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn adopt_pty(_master_fd: i32, _child_pid: u32) -> Result<PtyContext> {
+    Err(anyhow!(
+        "PTY hot-upgrade adopt mode is only supported on Unix"
+    ))
 }
 
 /// Spawn an agent process in a PTY
@@ -657,6 +903,7 @@ pub async fn spawn_agent(
     config: &CliConfig,
     cwd: &str,
     verbose: bool,
+    resume_scope: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 ) -> Result<PtyContext> {
     let pty_system = native_pty_system();
 
@@ -764,13 +1011,15 @@ pub async fn spawn_agent(
     // COLORTERM: neither the daemon (no controlling terminal) nor the recovered
     // login-shell env (captured without a tty) carries them — those vars are set
     // by the terminal emulator, not by the shell. Without them the wrapped CLI
-    // renders colorless in the web console. Fill only when absent so a
-    // terminal-launched agent keeps its real values (e.g. xterm-256color, tmux).
-    if std::env::var_os("TERM").is_none() {
-        cmd.env("TERM", "xterm-256color");
-    }
-    if std::env::var_os("COLORTERM").is_none() {
-        cmd.env("COLORTERM", "truecolor");
+    // renders colorless in the web console. An agent's shell tool passes
+    // TERM=dumb instead, and codex then stops at a "Continue anyway? [y/N]"
+    // prompt. Replace only an unusable TERM so a terminal-launched agent keeps
+    // its real values (e.g. xterm-256color, tmux).
+    for (key, value) in pty_terminal_env(
+        std::env::var_os("TERM").as_deref(),
+        std::env::var_os("COLORTERM").as_deref(),
+    ) {
+        cmd.env(key, value);
     }
 
     // Inject per-CLI env (e.g. glm → Z.AI endpoint). Expand ${VAR} against the
@@ -787,14 +1036,17 @@ pub async fn spawn_agent(
     }
 
     if verbose {
-        debug!(
-            "Spawning {} with args: {:?} in directory: {}",
-            binary, args, cwd
-        );
+        debug!("Spawning {} ({} arguments)", cli, args.len());
     }
 
     info!("Starting {} agent in {}...", cli, cwd);
 
+    // Check again at spawn. Passing the resolved path keeps a later change
+    // to the original symlink from redirecting the resumed child.
+    if let Some((home, original)) = resume_scope {
+        anyhow::ensure!(home.canonicalize()? == *original, "Codex home changed");
+        cmd.env("CODEX_HOME", original);
+    }
     // Spawn the child
     let child = slave.spawn_command(cmd)?;
 
@@ -893,6 +1145,41 @@ pub async fn spawn_agent(
         output_rx,
         writer: Arc::new(Mutex::new(writer)),
     })
+}
+
+/// True when a TERM value names a real terminal. Unset, blank and `dumb` do
+/// not: an agent's shell tool or cron often hands ay `TERM=dumb`, and a TUI
+/// child then refuses to start (codex stops at `TERM is set to "dumb" ...
+/// Continue anyway? [y/N]`) or draws without colour.
+pub(crate) fn is_usable_term(term: Option<&std::ffi::OsStr>) -> bool {
+    match term.and_then(|t| t.to_str()) {
+        Some(t) => {
+            let t = t.trim();
+            !t.is_empty() && t != "dumb"
+        }
+        // Non-UTF-8 TERM: not ours to judge, keep it.
+        None => term.is_some(),
+    }
+}
+
+/// The TERM/COLORTERM overrides a PTY child needs. The child runs in a real
+/// (xterm-emulated) terminal even when ay itself was launched without one, so
+/// an unusable TERM becomes xterm-256color and a missing or blank COLORTERM
+/// becomes truecolor. A real TERM the user set (tmux, screen, ...) is kept.
+/// Mirrors `fillPtyTerminalEnv` in ts/sessionEnv.ts.
+pub(crate) fn pty_terminal_env(
+    term: Option<&std::ffi::OsStr>,
+    colorterm: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if !is_usable_term(term) {
+        out.push(("TERM", "xterm-256color"));
+    }
+    let colorterm_blank = colorterm.is_none_or(|c| c.to_str().is_some_and(|c| c.trim().is_empty()));
+    if colorterm_blank {
+        out.push(("COLORTERM", "truecolor"));
+    }
+    out
 }
 
 /// Check if error is "command not found".
@@ -1154,6 +1441,40 @@ mod tests {
             Some(OsStr::new("999")),
             "AGENT_YES_PID is re-stamped, not stripped"
         );
+    }
+
+    #[test]
+    fn test_pty_terminal_env_replaces_dumb_and_missing_term() {
+        use std::ffi::OsStr;
+        let both = vec![("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
+        // A tool shell's TERM=dumb, an unset TERM, and a blank one all get a real terminal.
+        assert_eq!(pty_terminal_env(Some(OsStr::new("dumb")), None), both);
+        assert_eq!(pty_terminal_env(None, None), both);
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new(" ")), Some(OsStr::new(""))),
+            both
+        );
+        // COLORTERM the caller set survives even when TERM is replaced.
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new("dumb")), Some(OsStr::new("truecolor"))),
+            vec![("TERM", "xterm-256color")]
+        );
+    }
+
+    #[test]
+    fn test_pty_terminal_env_keeps_a_real_term() {
+        use std::ffi::OsStr;
+        assert!(
+            pty_terminal_env(Some(OsStr::new("tmux-256color")), Some(OsStr::new("24bit")))
+                .is_empty()
+        );
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new("screen")), None),
+            vec![("COLORTERM", "truecolor")]
+        );
+        assert!(is_usable_term(Some(OsStr::new("xterm-256color"))));
+        assert!(!is_usable_term(Some(OsStr::new("dumb"))));
+        assert!(!is_usable_term(None));
     }
 
     #[test]

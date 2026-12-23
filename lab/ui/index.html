@@ -1267,7 +1267,8 @@
         background: #0008;
       }
       #device-sync[hidden],
-      .viewmenupanel[hidden] {
+      .viewmenupanel[hidden],
+      .viewmenuitem[hidden] {
         display: none;
       }
       .viewmenuitem {
@@ -2342,6 +2343,15 @@
                   ⚙ Settings ▾
                 </button>
                 <div class="viewmenupanel" id="viewmenupanel" hidden>
+                  <a
+                    id="turnsignin"
+                    class="viewmenuitem"
+                    hidden
+                    href="/auth/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    >Sign in to use the TURN relay</a
+                  >
                   <button
                     id="foldbtn"
                     class="viewmenuitem"
@@ -2720,9 +2730,35 @@
       // /r/ rgui viewer reuses the exact same WebRTC + e2e wire (rtc.js imports
       // e2e.js internally). The console only needs the client class.
       import { RTCClient, sendRtcInput } from "./rtc.js";
+      import { mountStreamView } from "./stream-view.js";
+
+      // Hosted TURN is opt-in server-side: offer GitHub sign-in only once the
+      // Worker reports it configured, and only to signed-out browsers. The
+      // status probe is lazy (first time Settings opens, never at boot), loaded
+      // via a guarded dynamic import, so the console never waits on it.
+      let turnStatusAsked = false;
+      document.getElementById("viewmenubtn")?.addEventListener("click", () => {
+        if (turnStatusAsked) return;
+        turnStatusAsked = true;
+        import("./turn.js")
+          .then((m) => m.hostedTurnStatus())
+          .then(({ configured, signedIn }) => {
+            const item = document.getElementById("turnsignin");
+            if (!item) return;
+            // The existing account sign-in page (same flow as the account
+            // menu). It opens in a new tab so the room link, whose secret
+            // lives in the hash and is never sent to /auth/, stays open here.
+            item.href =
+              "/auth/?returnTo=" + encodeURIComponent(location.pathname + location.search);
+            item.hidden = !configured || signedIn;
+          })
+          .catch(() => {});
+      });
 
       let entries = [];
       let sel = null; // selected agent's composite key (room#pid)
+      let streamView = null;
+      const streamRawKeys = new Set();
       // Collaborative presence, fleet-wide: focusByKey maps an agent's _key ->
       // how many OTHER human peers are watching it (yellow bars + per-row chip);
       // peerTotal is the distinct-peer count for the header badge. stdinSeen +
@@ -5693,6 +5729,20 @@ my.translate = async (text, lang) => {
         const e = sel ? entries.find((x) => x._key === sel) : null;
         if (!e || data == null) return;
         perfNote("in", typeof data === "string" ? data.length : (data?.byteLength ?? 0));
+        if (e.mode === "stream" && !streamRawKeys.has(e._key) && typeof data === "string") {
+          if (data === "\x03" || data === "\x1b") {
+            txFor(e)
+              .post("/api/send", { keyword: String(e.pid), interrupt: true })
+              .catch(() => {});
+            return;
+          }
+          const cleaned = data.replace(/[\r\n]+$/, "");
+          if (!cleaned) return;
+          txFor(e)
+            .post("/api/send", { keyword: String(e.pid), msg: cleaned, code: "enter" })
+            .catch(() => {});
+          return;
+        }
         txFor(e)
           .post("/api/send", { keyword: String(e.pid), msg: data, code: "none", raw: true })
           .catch(() => {});
@@ -6377,7 +6427,7 @@ my.translate = async (text, lang) => {
                 const path = [fields.owner, fields.repo, fields.branch].filter(Boolean).join("/");
                 const id = [path, fields.sub].filter(Boolean).join(" → ") || `PID ${e.pid}`;
                 const cli = cliLabel(e);
-                return `<div class="row crow ${e._key === sel ? "sel" : ""}${rowFlags(e)}" data-key="${esc(e._key)}">${rowIoHeat(e)}
+                return `<div class="row crow ${e._key === sel ? "sel" : ""}${rowFlags(e)}" draggable="true" data-key="${esc(e._key)}">${rowIoHeat(e)}
         ${r.branch ? `<span class="tbranch">${esc(r.branch)}</span>` : ""}
         ${pinMarkHtml(e)}
         <span class="dot ${esc(e.status)}"></span>
@@ -6409,7 +6459,7 @@ my.translate = async (text, lang) => {
                     `<span class="rtag" data-k="${k}"><span style="opacity:.55">${k}:</span>${esc(v)}</span>`,
                 )
                 .join("");
-              return `<div class="row ${e._key === sel ? "sel" : ""}${rowFlags(e)}" data-key="${esc(e._key)}">${rowIoHeat(e)}
+              return `<div class="row ${e._key === sel ? "sel" : ""}${rowFlags(e)}" draggable="true" data-key="${esc(e._key)}">${rowIoHeat(e)}
         <div class="r1">${r.branch ? `<span class="tbranch">${esc(r.branch)}</span>` : ""}${pinMarkHtml(e)}<span class="dot ${esc(e.status)}"></span>
           <span class="name">${esc(cliLabel(e) || ident(e) || "agent")}</span>
           <span class="badge">pid ${e.pid}</span>
@@ -6506,9 +6556,60 @@ my.translate = async (text, lang) => {
       // Merge every source's stamped agents into the flat `entries` list, update
       // the connection badge + rooms panel, and re-render. Called after every poll
       // and every stream delta.
+      // The ay ext userscript's hub-less bridge (docs/ext.md, "Without a hub"): it
+      // drives agents through this console's own connections. Commands only — no
+      // token, room secret or transport is reachable from it, and rows carry no
+      // more than the agent list shows.
+      const bridgeListeners = new Set();
+      const bridgeRow = (e) => ({
+        key: e._key,
+        agentId: e.agent_id || null,
+        pid: e.pid,
+        cli: e.cli || "",
+        cwd: e.cwd || "",
+        title: e.title || "",
+        status: e.status || "",
+        host: e._host || "",
+        readonly: !!srcFor(e)?.readonly,
+      });
+      const bridgeFind = (ref) =>
+        entries.find(
+          (x) => x.status !== "exited" && (x._key === ref || (x.agent_id && x.agent_id === ref)),
+        );
+      window.__ayBridge = Object.freeze({
+        v: 1,
+        agents: () => entries.filter((e) => e.status !== "exited").map(bridgeRow),
+        /** Like `ay send <agent> <text>`: pasted, then Enter. */
+        async send(ref, text) {
+          const e = bridgeFind(String(ref));
+          if (!e) throw new Error("agent not found in this console");
+          if (srcFor(e)?.readonly) throw new Error("read-only share: sending is off");
+          await txFor(e).post("/api/send", { keyword: String(e.pid), msg: String(text) });
+          return true;
+        },
+        /** The agent's last `n` terminal lines as plain text. */
+        async read(ref, n = 60) {
+          const e = bridgeFind(String(ref));
+          const tx = e && srcFor(e)?.tx;
+          if (!tx?.fetchText) throw new Error("agent not found in this console");
+          const lines = Math.max(1, Math.min(400, Number(n) || 60));
+          return tx.fetchText("/api/read/" + encodeURIComponent(e.pid) + "?mode=tail&n=" + lines);
+        },
+        /** Called (no arguments) whenever the agent list changes. Returns an unsubscribe. */
+        onChange(cb) {
+          if (typeof cb !== "function") return () => {};
+          bridgeListeners.add(cb);
+          return () => bridgeListeners.delete(cb);
+        },
+      });
+
       function mergeRender() {
         const srcs = [...sources.values()];
         entries = srcs.flatMap((s) => s.agents || []);
+        for (const cb of bridgeListeners)
+          try {
+            cb();
+          } catch {}
         // Spot agents whose stdin just advanced (last_stdin_at bumped since we
         // last saw them — someone typed, or `ay send` pushed input) and arm the
         // pulse. Runs before renderList so the flashing rows render pulsing; the
@@ -6654,12 +6755,83 @@ my.translate = async (text, lang) => {
         if (es) es.close();
         replayTail = null;
         clearTimeout(replayTailTimer);
+        if (streamView) {
+          streamView.destroy();
+          streamView = null;
+        }
         if (term) {
           term.dispose();
           term = null;
         }
         const logEl = $("log");
         logEl.innerHTML = "";
+
+        if (e.mode === "stream" && !streamRawKeys.has(e._key)) {
+          const selKey = e._key;
+          const gen = ++tailGen;
+          streamView = mountStreamView(logEl, {
+            entry: e,
+            readonly: isReadonlyEnt(e),
+            onAnswer(reqId, choice) {
+              tx.post("/api/send", {
+                keyword: String(pid),
+                answer: { reqId, choice },
+              }).catch(() => {});
+            },
+            onInterrupt() {
+              tx.post("/api/send", {
+                keyword: String(pid),
+                interrupt: true,
+              }).catch(() => {});
+            },
+            onToggleRaw() {
+              streamRawKeys.add(selKey);
+              select(selKey);
+            },
+          });
+          const close = tx.subscribe(
+            "/api/events/" + encodeURIComponent(pid),
+            (ev) => {
+              if (streamView && sel === selKey && gen === tailGen) {
+                streamView.pushEvent(ev);
+              }
+            },
+            () => {
+              if (gen !== tailGen) return;
+              $("livedot").className = "dot active";
+              $("livetxt").textContent = "live";
+            },
+            () => {
+              if (gen !== tailGen) return;
+              $("livedot").className = "dot stopped";
+              $("livetxt").textContent = "disconnected";
+            },
+          );
+          es = { close };
+          return;
+        }
+
+        if (e.mode === "stream" && streamRawKeys.has(e._key)) {
+          const backBar = document.createElement("div");
+          backBar.style.cssText =
+            "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;font-size:11.5px;border-bottom:1px solid var(--border,rgba(255,255,255,0.1));background:var(--bg2,rgba(255,255,255,0.03));";
+          const lbl = document.createElement("span");
+          lbl.textContent = "Raw transcript (stream session)";
+          lbl.style.color = "var(--muted,#8b949e)";
+          const backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.textContent = "Structured stream view";
+          backBtn.style.cssText =
+            "border:1px solid var(--border,rgba(255,255,255,0.2));background:transparent;color:var(--fg,#e6edf3);border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer;";
+          const selKey = e._key;
+          backBtn.onclick = () => {
+            streamRawKeys.delete(selKey);
+            select(selKey);
+          };
+          backBar.append(lbl, backBtn);
+          logEl.append(backBar);
+        }
+
         renderFontSize = 0; // fresh terminal starts at the desired font (no fit override)
         term = new Terminal({
           convertEol: false,
@@ -7195,6 +7367,28 @@ my.translate = async (text, lang) => {
         }
         const row = ev.target.closest(".row");
         if (row) select(row.dataset.key);
+      });
+      // Drag an agent row out of the console: pages running the ay ext userscript
+      // show a drop zone for this type and connect the agent to that page.
+      $("list").addEventListener("dragstart", (ev) => {
+        const row = ev.target.closest?.(".row[data-key]");
+        const e = row && entries.find((x) => x._key === row.dataset.key);
+        if (!e || !ev.dataTransfer) return;
+        const agent = {
+          v: 1,
+          agentId: e.agent_id || null,
+          pid: e.pid,
+          cli: e.cli || "",
+          name: ident(e) || "",
+          title: e.title || "",
+          cwd: e.cwd || "",
+        };
+        ev.dataTransfer.effectAllowed = "copyLink";
+        ev.dataTransfer.setData("application/x-agent-yes-agent", JSON.stringify(agent));
+        ev.dataTransfer.setData(
+          "text/plain",
+          `${agent.cli || "agent"} ${agent.agentId || `pid ${agent.pid}`}`.trim(),
+        );
       });
       // Right-click an agent row → pin/unpin menu.
       $("list").addEventListener("contextmenu", (ev) => {

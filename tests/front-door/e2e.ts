@@ -63,6 +63,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isNativeSubcommand } from "../../ts/frontDoor/reference.ts";
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPO = path.resolve(HERE, "..", "..");
@@ -193,6 +194,10 @@ export function baseEnv(layout: Layout, legBin: string, home: string): Record<st
     HOME: home,
     TERM: "xterm-256color",
     LANG: "C.UTF-8",
+    // The runs capture stdout, and a start whose stdout is not a terminal is
+    // detached (S6) unless it opts into the foreground. The S6 rows of the
+    // hand-back matrix unset it.
+    AGENT_YES_ATTACH: "1",
   };
 }
 
@@ -626,7 +631,10 @@ export async function entryCheck(log: (s: string) => void): Promise<string[]> {
       .slice(1)
       .map((l) => JSON.parse(l) as FixtureLine)
       .filter((c) => Object.keys(c.probes).length === 0);
-    const natives = lines.filter((c) => c.outcome === "native");
+    // Exclude native Rust subcommands: the native front door handles them
+    // in-process, whereas the JS entry (dist/agent-yes.js) runs subcommands
+    // in TypeScript rather than spawning the Rust runner.
+    const natives = lines.filter((c) => c.outcome === "native" && !isNativeSubcommand(c.args));
     const chosen = new Map<string, FixtureLine>();
     for (const c of sample(natives, 300)) chosen.set(c.id, c);
     for (const c of natives.filter((c) => c.id.startsWith("E-"))) chosen.set(c.id, c);
@@ -1284,7 +1292,7 @@ function matrixRows(): MatrixRow[] {
     },
     { state: "ay --help", code: "help", args: ["--help"] },
     { state: "ay", code: "bare", args: [] },
-    { state: "ay ls", code: "subcommand", args: ["ls"] },
+    { state: "ay spawn", code: "subcommand", args: ["spawn"] },
     { state: "ay claude -- --rust", code: "token-anywhere", args: ["claude", "--", "--rust"] },
     { state: "ay --cwd /x claude", code: "cwd-flag", args: ["--cwd", "/x", "claude"] },
     { state: "ay claude help", code: "trailing-help", args: ["claude", "help"] },
@@ -1319,9 +1327,15 @@ function matrixRows(): MatrixRow[] {
       prepare: ({ work }) => write(path.join(work, ".env"), "FRONT_DOOR_E2E=1\n"),
     },
     {
+      state: "stdout a pipe",
+      code: "nested-background",
+      unset: ["AGENT_YES_ATTACH"],
+    },
+    {
       state: "AGENT_YES_PID=1, stdout a pipe",
       code: "nested-background",
       env: { AGENT_YES_PID: "1" },
+      unset: ["AGENT_YES_ATTACH"],
     },
     { state: "AGENT_YES_MAX_AGENTS=1", code: "spawn-gate", env: { AGENT_YES_MAX_AGENTS: "1" } },
     {

@@ -1,6 +1,6 @@
 {
   "name": "agent-yes",
-  "version": "1.329.0",
+  "version": "1.348.0",
   "description": "A meta-harness that drives agent harnesses: launch, automate, coordinate, and recover Claude Code, Codex, and other agent CLIs with ay <harness>.",
   "keywords": [
     "agent-harness",
@@ -67,6 +67,7 @@
     "!ts/terminal/*.spec.ts",
     "dist/**/*.js",
     "lab/ui/console-logic.js",
+    "lab/ui/stream-view.js",
     "lab/ui/device-sync.js",
     "lab/ui/device-transfer.js",
     "lab/ui/sync-storage.js",
@@ -79,6 +80,7 @@
     "lab/ui/qrcode.js",
     "lab/ui/room-client.js",
     "lab/ui/rtc.js",
+    "lab/ui/turn.js",
     "lab/ui/sw.js",
     "lab/ui/vendor/*.min.css",
     "lab/ui/vendor/*.min.js",
@@ -236,6 +238,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "codehost": "^0.39.0",
+    "gh-live": "^0.3.0",
     "html2canvas-pro": "^2.3.1",
     "husky": "^9.1.7",
     "liagent": "github:snolab/liagent#v0.1.2",

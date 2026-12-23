@@ -23,6 +23,9 @@ cp ../landing.html ./public/index.html
 # Shared account UI and the Google sign-in page live at the stable /auth/ path.
 mkdir -p ./public/auth
 cp ../auth/* ./public/auth/
+# Account-owned webhook management is a separate stable page.
+mkdir -p ./public/webhooks
+cp ../webhooks/* ./public/webhooks/
 # The room landing page (a room link opened in a browser). Its own directory so
 # the URL keeps its trailing slash: a bare /room WOULD match worker.ts's
 # signaling route (/^\/([A-Za-z0-9_-]{1,64})$/) on a websocket upgrade and be
@@ -74,6 +77,12 @@ bun build ../../../ts/terminal/browser.ts --outfile ./public/w/terminal.js --for
 # Widget sensor lib (`import { AyWidget } from "agent-yes/widgets"` / agent-yes/widget):
 # an in-page agent sensor (selection/dom/screenshot) an agent reads via `ay widget`.
 bun build ../../../ts/widget/browser.ts --outfile ./public/w/widget.js --format esm --target browser --minify
+
+# The browser extension (userscript) and its page at /ext/. ext/ is its own
+# package (vite-plugin-monkey), so install it here; beta builds point the script
+# at the beta origin so it updates from there.
+(cd ../../../ext && bun install --frozen-lockfile)
+bun ../../../ext/hosted.ts ./public/ext "${AGENT_YES_ORIGIN:-https://agent-yes.com}"
 
 cp _headers ./public/_headers
 bun ../../../scripts/build-rgui.ts ./public/r

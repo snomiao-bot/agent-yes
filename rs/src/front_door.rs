@@ -108,6 +108,7 @@ pub const PRE_TOKENS: &[&str] = &[
     "--use-skills",
     "--yes",
     "-y",
+    "--stream",
     "--prompt",
     "--prompt=",
     "-p",
@@ -124,9 +125,11 @@ pub const ANYWHERE_TOKENS: &[&str] = &[
     "--swarm=",
     "--cli",
     "--cli=",
-    "--output-format",
-    "--output-format=",
 ];
+
+/// Arguments to a CLI that ask for its help or version and exit (S6): such a
+/// start always runs in the foreground. CLI_INFO_FLAGS of ts/forkNested.ts.
+pub const CLI_INFO_FLAGS: &[&str] = &["-h", "--help", "-v", "-V", "--version"];
 
 /// T7: the modes whose `.env.M` and `.env.M.local` bun loads from the working
 /// directory, beside `.env`, `.env.local` and the mode NODE_ENV names.
@@ -149,6 +152,7 @@ pub const PATTERN_KEYS: &[&str] = &[
     "updateAvailable",
     "autoRetry",
     "needsInput",
+    "scrolledUp",
     "resumeCommand",
 ];
 
@@ -301,8 +305,6 @@ pub trait Probes {
     fn debug_env(&self) -> bool;
     fn tray_env(&self) -> bool;
     fn dyld_env(&self) -> bool;
-    /// AGENT_YES_PID is set and not empty.
-    fn nested(&self) -> bool;
     fn attach_env(&self) -> bool;
     fn stdout_tty(&self) -> bool;
     fn spawn_gate(&self) -> SpawnGate;
@@ -317,6 +319,10 @@ pub trait Probes {
     fn config_stream_clis(&self) -> Vec<String>;
     fn exe_dir_config(&self) -> bool;
     fn cwd_occupied(&self) -> bool;
+    /// AGENT_YES_PID unset and a live registered agent is an ancestor of this process.
+    fn parent_inferable(&self) -> bool;
+    /// S6: the CLI's binary (its config's `binary`, else its name) is on PATH.
+    fn cli_found(&self, cli: &str) -> bool;
     fn stdout_kind(&self) -> StdoutKind;
     /// FORCE_COLOR or NO_COLOR set, or TERM unset or `dumb`.
     fn colour_env(&self) -> bool;
@@ -366,9 +372,11 @@ pub enum Reason {
     HomeDirMissing,
     MigrationDue,
     Config(ConfigVerdict),
+    #[allow(dead_code)]
     ConfigStreamArgs,
     ExeDirConfig,
     CwdOccupied,
+    ParentInferable,
     BannerStdout,
     BannerColour,
     /// Rust only (3.7): the runner's parser refuses the vector.
@@ -434,6 +442,7 @@ impl Reason {
             Reason::ConfigStreamArgs => "config-stream-args",
             Reason::ExeDirConfig => "exe-dir-config",
             Reason::CwdOccupied => "cwd-occupied",
+            Reason::ParentInferable => "parent-inferable",
             Reason::BannerStdout => "banner-stdout",
             Reason::BannerColour => "banner-colour",
             Reason::RunnerUsage => "runner-usage",
@@ -479,6 +488,7 @@ fn pre_id(token: &str) -> &'static str {
         "--queue" => "queue",
         "--use-skills" => "use-skills",
         "--yes" | "-y" => "yes",
+        "--stream" => "stream",
         "--prompt" | "-p" => "prompt",
         other => unreachable!("{other} is not a PRE form"),
     }
@@ -489,7 +499,14 @@ fn pre_kind(token: &str) -> ValueKind {
         ValueKind::Joined
     } else if matches!(
         token,
-        "--continue" | "-c" | "--install" | "--queue" | "--use-skills" | "--yes" | "-y"
+        "--continue"
+            | "-c"
+            | "--install"
+            | "--queue"
+            | "--use-skills"
+            | "--yes"
+            | "-y"
+            | "--stream"
     ) {
         ValueKind::None
     } else {
@@ -657,6 +674,247 @@ fn banner_measured(platform: Platform, kind: StdoutKind) -> bool {
         .any(|(system, kinds)| *system == platform.name() && kinds.contains(&kind.name()))
 }
 
+/// Whether a positional token looks like a static remote spec (`http://`,
+/// `https://`, `webrtc://`, `token@host`, or `host:kw`).
+fn looks_like_remote_token(token: &str) -> bool {
+    token.starts_with("http://")
+        || token.starts_with("https://")
+        || token.starts_with("webrtc://")
+        || token.contains('@')
+        || token.contains(':')
+}
+
+/// Return the first positional argument in `rest`, skipping flags and values
+/// of known value-taking flags.
+fn first_positional<'a>(rest: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if a == "--" {
+            return rest.get(i + 1).map(String::as_str);
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            return Some(a);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `args` is a subcommand invocation handled natively by Rust.
+///
+/// Mirrors `isNativeSubcommand` in `ts/frontDoor/reference.ts`:
+/// - `usage`, `reap`, `whoami`, `kill`: always native.
+/// - Tier 1 read-only local subcommands (`ls`/`list`, `ps`, `status`,
+///   `cat`/`read`/`tail`/`head`, `result`, `note`) and Tier 1 control/messaging
+///   local subcommands (`stop`, `exit`, `restart`, `msgs`, `key`, `submit`,
+///   `send`): native unless static remote, streaming, wait, or unported
+///   flags/specs are present. Runtime remote aliases (from `remotes.yaml`),
+///   interactive TTY pickers, or complex delivery/composer flows still hand
+///   back cleanly via `CliOutcome::HandBack`.
+pub fn is_native_subcommand(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[1..];
+    match cmd {
+        "usage" | "reap" | "whoami" | "kill" => true,
+        "ls" | "list" => !rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-w" | "--watch"
+                    | "--hosts"
+                    | "--all-remotes"
+                    | "--all-hosts"
+                    | "--waitFor"
+                    | "--wait-for"
+                    | "--remote"
+                    | "--versions"
+                    | "--interval"
+                    | "--timeout"
+                    | "--grace"
+            ) || a.starts_with("--waitFor=")
+                || a.starts_with("--wait-for=")
+                || a.starts_with("--remote=")
+                || a.starts_with("--interval=")
+                || a.starts_with("--timeout=")
+                || a.starts_with("--grace=")
+                || (!a.starts_with('-') && looks_like_remote_token(a))
+        }),
+        "ps" => !rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "--procs" | "--remote") || a.starts_with("--remote=")),
+        "status" => !rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-w" | "--watch"
+                    | "--wait"
+                    | "--wait-idle"
+                    | "--timeout"
+                    | "--interval"
+                    | "--remote"
+            ) || a.starts_with("--timeout=")
+                || a.starts_with("--interval=")
+                || a.starts_with("--remote=")
+                || (!a.starts_with('-') && looks_like_remote_token(a))
+        }),
+        "cat" | "read" | "tail" | "head" => !rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-f" | "--follow"
+                    | "--until"
+                    | "--fail-on"
+                    | "--count"
+                    | "--regex"
+                    | "-i"
+                    | "--ignore-case"
+                    | "--timeout"
+                    | "--match-backlog"
+                    | "-q"
+                    | "--quiet"
+                    | "--reconnect-timeout"
+                    | "--remote"
+            ) || a.starts_with("--until=")
+                || a.starts_with("--fail-on=")
+                || a.starts_with("--count=")
+                || a.starts_with("--timeout=")
+                || a.starts_with("--reconnect-timeout=")
+                || a.starts_with("--remote=")
+                || (!a.starts_with('-') && looks_like_remote_token(a))
+        }),
+        "result" => {
+            if rest.first().map(String::as_str) == Some("set") {
+                return false;
+            }
+            !rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--wait" | "--timeout" | "--interval" | "--remote"
+                ) || a.starts_with("--timeout=")
+                    || a.starts_with("--interval=")
+                    || a.starts_with("--remote=")
+                    || (!a.starts_with('-') && looks_like_remote_token(a))
+            })
+        }
+        "note" => !rest.iter().any(|a| {
+            a == "--remote"
+                || a.starts_with("--remote=")
+                || (!a.starts_with('-') && looks_like_remote_token(a))
+        }),
+        "stop" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["--method", "--cwd"])
+                    .is_some_and(looks_like_remote_token)
+        }
+        "exit" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["--cwd"]).is_some_and(looks_like_remote_token)
+        }
+        "msgs" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["-n", "--n", "--cwd"])
+                    .is_some_and(looks_like_remote_token)
+        }
+        "key" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["--pace", "--cwd"])
+                    .is_some_and(looks_like_remote_token)
+        }
+        "restart" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote=") || a == "--scheduled")
+                && !first_positional(rest, &["--cwd"]).is_some_and(looks_like_remote_token)
+        }
+        "submit" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["--cwd"]).is_some_and(looks_like_remote_token)
+        }
+        "send" => {
+            !rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote="))
+                && !first_positional(rest, &["--code", "--remark", "--source", "--cwd"])
+                    .is_some_and(looks_like_remote_token)
+        }
+        "serve" => {
+            // Plain `status --show` goes to Rust first: it reveals a native service's
+            // explicit room link, and hands back to TypeScript when there is none.
+            // `--json` always stays TypeScript's (the full status schema); it asks
+            // `ayrs` for the revealed link itself.
+            if matches!(
+                rest,
+                [a, b] if a == "status" && b == "--show"
+            ) {
+                return true;
+            }
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("logs" | "healthcheck" | "start" | "stop")
+            ) {
+                return false;
+            }
+            let has_port = rest
+                .iter()
+                .any(|a| a == "--port" || a.starts_with("--port="));
+            for (i, a) in rest.iter().enumerate() {
+                let s = a.as_str();
+                if matches!(
+                    s,
+                    "--no-rust"
+                        | "--share"
+                        | "-d"
+                        | "--daemon"
+                        | "--local"
+                        | "--tls-cert"
+                        | "--tls-key"
+                        | "--takeover"
+                        | "--allow-spawn"
+                        | "--json"
+                        | "--show"
+                ) || s.starts_with("--share=")
+                    || s.starts_with("--tls-cert=")
+                    || s.starts_with("--tls-key=")
+                {
+                    return false;
+                }
+                if (s == "--http" || s.starts_with("--http=")) && !has_port {
+                    return false;
+                }
+                if s == "--host" {
+                    if !has_port {
+                        return false;
+                    }
+                    let val = rest.get(i + 1).map(String::as_str);
+                    if !matches!(val, Some("127.0.0.1" | "localhost" | "::1")) {
+                        return false;
+                    }
+                } else if let Some(val) = s.strip_prefix("--host=") {
+                    if !has_port || !matches!(val, "127.0.0.1" | "localhost" | "::1") {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The front door's decision for the npm command `command` (`ay`), the
 /// user's arguments `args` (argv[1..]) and what the probes answer
 /// (docs/front-door.md, "The rules, in evaluation order").
@@ -694,6 +952,12 @@ pub fn decide(command: &str, args: &[OsString], probes: &dyn Probes) -> Outcome 
     if args.is_empty() {
         return Back(Reason::Bare);
     }
+    if is_native_subcommand(&args) {
+        if let Some(reason) = guards(probes) {
+            return Back(reason);
+        }
+        return Outcome::Native(args);
+    }
     if crate::cli::is_subcommand(&args[0], true) {
         return Back(Reason::Subcommand);
     }
@@ -712,8 +976,8 @@ pub fn decide(command: &str, args: &[OsString], probes: &dyn Probes) -> Outcome 
     }
 
     // The grammar.
-    let cli = match grammar(&args, SUPPORTED_CLIS) {
-        Ok(i) => args[i].clone(),
+    let cli_at = match grammar(&args, SUPPORTED_CLIS) {
+        Ok(i) => i,
         Err(reason) => return Back(reason),
     };
 
@@ -745,8 +1009,17 @@ pub fn decide(command: &str, args: &[OsString], probes: &dyn Probes) -> Outcome 
     if probes.env_files() != EnvFiles::None {
         return Back(Reason::EnvFiles);
     }
-    // shouldForkNested (ts/forkNested.ts) with detach false.
-    if !probes.attach_env() && !probes.stdout_tty() && probes.nested() {
+    // shouldForkNested (ts/forkNested.ts) with detach false: any start whose
+    // stdout is not a terminal is detached by the JavaScript, nested or not,
+    // unless it asks the CLI for its help or version, or the CLI is not
+    // installed (the runner's pre-flight answers that, with 127).
+    if !probes.attach_env()
+        && !probes.stdout_tty()
+        && !args[cli_at + 1..dash]
+            .iter()
+            .any(|a| CLI_INFO_FLAGS.contains(&a.as_str()))
+        && probes.cli_found(&args[cli_at])
+    {
         return Back(Reason::NestedBackground);
     }
     match probes.spawn_gate() {
@@ -771,14 +1044,17 @@ pub fn decide(command: &str, args: &[OsString], probes: &dyn Probes) -> Outcome 
     if let Some(verdict) = probes.config() {
         return Back(Reason::Config(verdict));
     }
-    if probes.config_stream_clis().contains(&cli) {
-        return Back(Reason::ConfigStreamArgs);
-    }
+    // Stream defaultArgs (--output-format stream-json, etc.) are now handled
+    // natively by the Rust stream runner (`rs/src/stream/`).
+    let _ = probes.config_stream_clis();
     if probes.exe_dir_config() {
         return Back(Reason::ExeDirConfig);
     }
     if probes.cwd_occupied() {
         return Back(Reason::CwdOccupied);
+    }
+    if probes.parent_inferable() {
+        return Back(Reason::ParentInferable);
     }
     // The banner: only where banner.json measured this kind of stdout on this system.
     if !banner_measured(platform, probes.stdout_kind()) {
@@ -1240,6 +1516,58 @@ pub fn cwd_occupied_state(
     false
 }
 
+/// The parent-inferable probe (3.8): an upper bound of inferParentAgentPid
+/// (ts/spawnerAncestry.ts), which the launcher runs when AGENT_YES_PID is unset
+/// and then stamps on the environment of the runner. `pids` is the text of
+/// pids.jsonl as for [`cwd_occupied_state`]; `ancestors` is asked only when a
+/// record could match, and answers None when the process table cannot be read.
+/// The registration-age check and the merge of a pid's lines are left out:
+/// both can only turn a yes into a no.
+pub fn parent_inferable_state(
+    nested: bool,
+    no_infer: Option<&str>,
+    pids: Option<Option<&str>>,
+    ancestors: impl FnOnce() -> Option<Vec<u32>>,
+) -> bool {
+    if nested || no_infer == Some("1") {
+        return false;
+    }
+    let Some(pids) = pids else {
+        return false;
+    };
+    let Some(text) = pids else {
+        return true;
+    };
+    let mut registered: Vec<u32> = Vec::new();
+    for line in text.split('\n') {
+        let t = js_trim(line);
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(rec)) = serde_json::from_str::<serde_json::Value>(t)
+        else {
+            continue;
+        };
+        if rec.get("status").and_then(|v| v.as_str()) == Some("exited") {
+            continue;
+        }
+        for key in ["pid", "wrapper_pid"] {
+            if let Some(p) = rec.get(key).and_then(|v| v.as_u64()) {
+                if let Ok(p) = u32::try_from(p) {
+                    registered.push(p);
+                }
+            }
+        }
+    }
+    if registered.is_empty() {
+        return false;
+    }
+    match ancestors() {
+        None => true,
+        Some(chain) => chain.iter().any(|a| registered.contains(a)),
+    }
+}
+
 /// Where a config file lies, for the config probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigPlace {
@@ -1545,9 +1873,6 @@ mod tests {
         fn dyld_env(&self) -> bool {
             self.b("dyldEnv")
         }
-        fn nested(&self) -> bool {
-            self.b("nested")
-        }
         fn attach_env(&self) -> bool {
             self.b("attachEnv")
         }
@@ -1585,6 +1910,12 @@ mod tests {
         }
         fn cwd_occupied(&self) -> bool {
             self.b("cwdOccupied")
+        }
+        fn parent_inferable(&self) -> bool {
+            self.b("parentInferable")
+        }
+        fn cli_found(&self, _cli: &str) -> bool {
+            self.b("cliFound")
         }
         fn stdout_kind(&self) -> StdoutKind {
             match self.s("stdoutKind").as_str() {
@@ -1845,6 +2176,56 @@ mod tests {
     }
 
     #[test]
+    fn probes_parent_inferable() {
+        let pids = r#"{"pid":1111,"wrapper_pid":1110,"status":"active"}
+{"pid":2222,"wrapper_pid":2221,"status":"exited"}
+not json
+"#;
+        let chain = || Some(vec![8000, 1111, 1110]);
+        assert!(parent_inferable_state(false, None, Some(Some(pids)), chain));
+        // Only the wrapper is an ancestor.
+        assert!(parent_inferable_state(
+            false,
+            None,
+            Some(Some(pids)),
+            || Some(vec![8000, 1110])
+        ));
+        // No registered ancestor, or only an exited one.
+        assert!(!parent_inferable_state(
+            false,
+            None,
+            Some(Some(pids)),
+            || Some(vec![8000, 2221])
+        ));
+        // AGENT_YES_PID set, or the opt-out: the launcher does not look.
+        assert!(!parent_inferable_state(true, None, Some(Some(pids)), chain));
+        assert!(!parent_inferable_state(
+            false,
+            Some("1"),
+            Some(Some(pids)),
+            chain
+        ));
+        // No pids.jsonl: nothing to match, and the table is not read.
+        assert!(!parent_inferable_state(false, None, None, || panic!(
+            "not asked"
+        )));
+        assert!(!parent_inferable_state(
+            false,
+            None,
+            Some(Some("")),
+            || panic!("not asked")
+        ));
+        // Unreadable index or process table: the safe side.
+        assert!(parent_inferable_state(false, None, Some(None), chain));
+        assert!(parent_inferable_state(
+            false,
+            None,
+            Some(Some(pids)),
+            || None
+        ));
+    }
+
+    #[test]
     fn probes_cwd_occupied() {
         for v in probes()["cwdOccupied"].as_array().unwrap() {
             let pids = match &v["pids"] {
@@ -2034,5 +2415,67 @@ mod tests {
         codes.sort();
         codes.dedup();
         assert_eq!(codes.len(), reasons.len());
+    }
+
+    #[test]
+    fn serve_native_vs_handback_routing() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Native Rust serve invocations
+        for args in [
+            &["serve"][..],
+            &["serve", "--help"][..],
+            &["serve", "-h"][..],
+            &["serve", "--webrtc"][..],
+            &["serve", "--port", "8765"][..],
+            &["serve", "--port=8765", "--http", "--host", "127.0.0.1"][..],
+            &["serve", "--port", "8765", "--host=localhost"][..],
+            &[
+                "serve",
+                "--webrtc",
+                "--join",
+                "--sighost",
+                "sig.example.com",
+            ][..],
+            &["serve", "--token", "tok123", "--port", "8765"][..],
+            &["serve", "install"][..],
+            &["serve", "uninstall"][..],
+            &["serve", "restart"][..],
+            &["serve", "status"][..],
+            // Rust reveals a native service's room link first, else hands back to TS.
+            &["serve", "status", "--show"][..],
+            &["serve", "join-secret"][..],
+            &["serve", "join-secret", "--new"][..],
+        ] {
+            assert!(
+                is_native_subcommand(&s(args)),
+                "expected native for {args:?}"
+            );
+        }
+        // TS-only serve invocations (must HandBack)
+        for args in [
+            &["serve", "status", "--show", "--json"][..],
+            &["serve", "status", "--json", "--show"][..],
+            &["serve", "logs"][..],
+            &["serve", "healthcheck"][..],
+            &["serve", "start"][..],
+            &["serve", "stop"][..],
+            &["serve", "--no-rust", "--webrtc"][..],
+            &["serve", "--share"][..],
+            &["serve", "-d", "--webrtc"][..],
+            &["serve", "--daemon"][..],
+            &["serve", "--local"][..],
+            &["serve", "--http"][..],
+            &["serve", "--host", "0.0.0.0", "--port", "8765"][..],
+            &["serve", "--host=0.0.0.0", "--port=8765"][..],
+            &["serve", "--host", "127.0.0.1"][..],
+            &["serve", "--tls-cert", "c.pem", "--tls-key", "k.pem"][..],
+            &["serve", "--webrtc", "--takeover"][..],
+            &["serve", "status", "--json"][..],
+        ] {
+            assert!(
+                !is_native_subcommand(&s(args)),
+                "expected HandBack for {args:?}"
+            );
+        }
     }
 }
